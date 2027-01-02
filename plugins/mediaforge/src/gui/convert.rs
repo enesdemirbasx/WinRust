@@ -1,8 +1,11 @@
-//! Convert tab: batch conversion of any number of files to one of the 56 supported formats.
+//! Convert tab: batch conversion of any number of files. The target list only offers formats that really fit the
+//! detected content of the files (shared rules in `compat`), never every format for every file.
 use super::controls::*;
 use super::convert_job::{self, Item};
+use super::convert_targets;
 use super::*;
-use crate::formats::{self, Kind};
+use crate::detect::{self, Detect};
+use crate::formats::Format;
 use crate::m;
 use crate::{cli, codec, engine};
 use std::path::PathBuf;
@@ -51,6 +54,8 @@ pub struct ConvertPage {
     bar: HWND,
     status: HWND,
     files: Vec<PathBuf>,
+    /// Targets currently listed in `fmt`, in combo order.
+    visible: Vec<&'static Format>,
     busy: bool,
     cancel: Arc<AtomicBool>,
 }
@@ -63,43 +68,51 @@ impl ConvertPage {
             quality: n(), qlabel: n(), enc: n(), bg: n(), out: n(), browse: n(), over: n(), start: n(), cancel_btn: n(),
             bar: n(), status: n(),
             files: Vec::new(),
+            visible: Vec::new(),
             busy: false,
             cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    fn format_index(id: &str) -> Option<usize> {
-        formats::FORMATS.iter().position(|f| f.id == id)
+    /// Detected types of the rows that drive the target list: the selected rows, or all rows when none is selected.
+    fn active_files(&self) -> Vec<PathBuf> {
+        let picks: Vec<PathBuf> = self.files.iter().enumerate().filter(|(i, _)| send(self.list, LB_GETSEL, *i, 0) > 0).map(|(_, p)| p.clone()).collect();
+        if picks.is_empty() { self.files.clone() } else { picks }
     }
 
-    fn suggest(&self) {
-        let Some(first) = self.files.first() else { return };
-        let want = match formats::kind_of(first) {
-            Kind::Image => "png",
-            Kind::Video => "mp4",
-            Kind::Audio => "mp3",
-            Kind::Text => "txt",
-        };
-        if let Some(i) = Self::format_index(want) {
+    /// Rebuild the target list for the detected content of the active files and show what the first one is.
+    fn refill(&mut self) {
+        let picks = self.active_files();
+        let dets: Vec<Detect> = picks.iter().map(|p| detect::detect(p)).collect();
+        let prev = combo_sel(self.fmt).and_then(|i| self.visible.get(i)).map(|f| f.id);
+        let cands = convert_targets::candidates(&dets);
+        send(self.fmt, CB_RESETCONTENT, 0, 0);
+        for f in &cands {
+            combo_add(self.fmt, &convert_targets::combo_label(f));
+        }
+        self.visible = cands;
+        let want = prev.or_else(|| convert_targets::default_target(&dets).map(|f| f.id));
+        if let Some(i) = want.and_then(|id| self.visible.iter().position(|f| f.id == id)) {
             combo_set(self.fmt, i);
         }
+        let usable = !self.visible.is_empty();
+        enable(self.start, usable && !self.busy);
+        let name = picks.first().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        set_text(self.status, &convert_targets::status_line(&name, &dets, usable));
     }
 
     fn add_paths(&mut self, paths: Vec<PathBuf>) {
-        let before = self.files.len();
         for p in paths {
             if p.is_file() {
                 list_add(self.list, &p.display().to_string());
                 self.files.push(p);
             }
         }
-        if before == 0 && !self.files.is_empty() {
-            self.suggest();
-        }
+        self.refill();
     }
 
     fn selected(&self) -> Vec<Item> {
-        let Some(dst) = combo_sel(self.fmt).and_then(|i| formats::FORMATS.get(i)) else { return Vec::new() };
+        let Some(dst) = combo_sel(self.fmt).and_then(|i| self.visible.get(i)).copied() else { return Vec::new() };
         let mut out = Vec::new();
         for (i, p) in self.files.iter().enumerate() {
             if send(self.list, LB_GETSEL, i, 0) > 0 {
@@ -159,10 +172,8 @@ impl Page for ConvertPage {
         self.add = button(h, m!("Добавить файлы...", "Add files...", tr: "Dosya ekle...", tw: "新增檔案…"), false, ADD);
         self.clear = button(h, m!("Очистить", "Clear", tr: "Temizle", tw: "清除"), false, CLEAR);
         self.l_fmt = label(h, m!("Целевой формат", "Target format", tr: "Hedef biçim", tw: "目標格式"));
-        let items: Vec<String> = formats::FORMATS.iter().map(|f| format!("{} — {} [{}]", f.id, f.label, f.kind.label())).collect();
-        let refs: Vec<&str> = items.iter().map(|s| s.as_str()).collect();
-        self.fmt = combo(h, FMT, &refs);
-        combo_set(self.fmt, Self::format_index("png").unwrap_or(0));
+        // filled from the detected file types by `refill`
+        self.fmt = combo(h, FMT, &[]);
         self.l_q = label(h, m!("Качество (1-100)", "Quality (1-100)", tr: "Kalite (1-100)", tw: "品質 (1-100)"));
         self.qlabel = label(h, "92");
         self.quality = track(h, QUALITY, 1, 100, 92);
@@ -226,9 +237,13 @@ impl Page for ConvertPage {
                 let files = open_files(self.hwnd, title, filter);
                 self.add_paths(files);
             }
+            LIST if code == LBN_SELCHANGE as u16 => self.refill(),
             CLEAR if clicked => {
                 list_clear(self.list);
                 self.files.clear();
+                self.visible.clear();
+                send(self.fmt, CB_RESETCONTENT, 0, 0);
+                enable(self.start, false);
                 set_text(self.status, "");
                 progress_set(self.bar, 0);
             }
@@ -267,7 +282,7 @@ impl Page for ConvertPage {
         } else if msg == WM_JOB_DONE {
             let r = take_done(lp);
             self.busy = false;
-            enable(self.start, true);
+            enable(self.start, !self.visible.is_empty());
             enable(self.cancel_btn, false);
             progress_set(self.bar, 0);
             match r {

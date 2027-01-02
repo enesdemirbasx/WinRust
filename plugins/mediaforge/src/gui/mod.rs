@@ -5,6 +5,7 @@ mod bg_ops;
 mod controls;
 mod convert;
 mod convert_job;
+mod convert_targets;
 mod dialogs;
 mod image_state;
 mod jobs;

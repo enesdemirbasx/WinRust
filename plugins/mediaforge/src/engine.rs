@@ -2,7 +2,7 @@
 //! and video editing. Every output goes through `atomic::write_atomic`, so no job ever leaves a half-written file.
 use crate::formats::{self, Backend, Format, Kind};
 use crate::photo::{self, Adjust};
-use crate::{atomic, bg, ffmpeg, font, imageconv, textconv, video};
+use crate::{atomic, bg, compat, detect, ffmpeg, font, imageconv, textconv, video};
 use image::DynamicImage;
 use std::ffi::OsString;
 use std::fs;
@@ -48,6 +48,11 @@ fn animated_src(input: &Path) -> bool {
 /// Converts one file to `dst`. `prog` receives 0.0..=1.0; a set `cancel` stops ffmpeg jobs early.
 pub fn convert(input: &Path, dst: &Format, opt: &ConvertOpts, cancel: &AtomicBool, prog: &mut dyn FnMut(f64)) -> Result<PathBuf, String> {
     require_file(input)?;
+    // only real, supported conversions: the detected content decides, never the bare extension
+    let det = detect::detect(input);
+    if !compat::allows(&det, dst) {
+        return Err(compat::reject_message(input, &det, dst));
+    }
     prog(0.0);
     // H.265 shares the .mp4 extension with H.264: a suffix keeps both files apart next to the source.
     let out = if dst.id == "hevc" {
@@ -76,7 +81,7 @@ pub fn convert(input: &Path, dst: &Format, opt: &ConvertOpts, cancel: &AtomicBoo
 
 fn convert_ffmpeg(input: &Path, dst: &Format, out: &Path, overwrite: bool, cancel: &AtomicBool, prog: &mut dyn FnMut(f64)) -> Result<(), String> {
     let exe = ffmpeg::ffmpeg()?;
-    let src_kind = formats::kind_of(input);
+    let src_kind = detect::real_kind(input);
     let single = (src_kind == Kind::Image && !animated_src(input)) || (src_kind == Kind::Video && still_only(dst));
     let duration = if src_kind == Kind::Image { 0.0 } else { ffmpeg::probe(input).map(|i| i.duration).unwrap_or(0.0) };
     atomic::write_atomic(out, overwrite, |part| {

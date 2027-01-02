@@ -160,7 +160,7 @@ pub(crate) fn pu_uninstall() -> Result<(), String> {
     Ok(())
 }
 
-use super::convert_menu::{CONVERT_MENU_KEY, convert_menu_reg, reg_utf16};
+use super::convert_menu::{convert_menu_keys, convert_menu_reg, reg_utf16};
 
 fn mv_register_menu() -> Result<(), String> {
     let exe = mv_dir().join("mediaforge.exe").display().to_string();
@@ -172,7 +172,9 @@ fn mv_register_menu() -> Result<(), String> {
 }
 
 fn mv_unregister_menu() {
-    let _ = run("reg", &["delete", CONVERT_MENU_KEY, "/f"]);
+    for key in convert_menu_keys() {
+        let _ = run("reg", &["delete", &key, "/f"]);
+    }
 }
 
 /// Media Studio: file conversion, photo and video editing, background removal. Adds the file right-click menu.
